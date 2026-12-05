@@ -246,7 +246,7 @@ def run_sweep(args):
     vanishes, so the two differ by the normal part alone, J (N_b log(pi sigma^2) + |y_n|^2 / sigma^2).
     """
     k, semiaxes, points, e1, e2 = load_config(args.config)
-    configs = dipoles(points, e1, e2)
+    configs = dipoles(args.radius * points, e1, e2)
     ns_all, nb_all = np.array(args.ns), np.array(args.nb)
     ln_all = np.arange(args.ln_max, args.ln_min - 0.5, -args.ln_step, dtype=float)
     n = len(configs)
@@ -295,7 +295,7 @@ def run_sweep(args):
     os.makedirs(args.outdir, exist_ok=True)
     out = os.path.join(args.outdir, "sweep.npz")
     np.savez(out, n_spectral=ns_all, n_boundary=nb_all, log_noise=ln_all, T=T, std=std,
-             gram_eig=gram_eig, nlml=nlml, nlml_tangential=nlml_t, quad_tangential=quad_t, prior_precision=ns_all.astype(float), jitter=JITTER)
+             gram_eig=gram_eig, nlml=nlml, nlml_tangential=nlml_t, quad_tangential=quad_t, prior_precision=ns_all.astype(float), jitter=JITTER, radius=args.radius)
     print(f"wrote {out}")
 
 
@@ -371,6 +371,8 @@ def main():
     sw.add_argument("--ln-max", type=float, default=-6.0)
     sw.add_argument("--ln-min", type=float, default=-36.0)
     sw.add_argument("--ln-step", type=float, default=1.0)
+    sw.add_argument("--radius", type=float, default=1.0,
+                    help="radius of the dipole sphere, 1 in the benchmark")
     sw.add_argument("--outdir", default="out/sweep/ellipse")
     sw.set_defaults(func=run_sweep)
 
