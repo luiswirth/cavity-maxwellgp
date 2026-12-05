@@ -16,11 +16,19 @@ jax.config.update("jax_enable_x64", True)
 
 JITTER = 1e-8
 
+# The data are exact, so the noise variance is only regularization: the smallest
+# that keeps the Cholesky factorization stable over the whole (N_s, N_b) grid.
+# e^-30 fails at N_s = 1024, N_b = 8192 (see the `sweep` mode).
+LOG_NOISE = -29.0
+
+GRID_NS = (16, 32, 64, 128, 192, 256, 384, 512, 768, 1024)
+GRID_NB = (256, 512, 1024, 2048, 4096, 8192)
+
 
 @dataclass
 class GPConfig:
     n_boundary: int = 1200
-    log_noise: float = -12.0
+    log_noise: float = LOG_NOISE
     opt_noise: bool = False
     opt_steps: int = 200
 
@@ -88,7 +96,6 @@ def optimize_log_noise(kernel, log_noise0, X_train, Y, steps, lr=0.05):
 def fit(cfg, semiaxes, k, Y, n_spectral):
     bnd_points, bnd_normals = boundary_collocation(semiaxes, cfg.n_boundary)
     X_train = jnp.asarray(np.concatenate([bnd_points, bnd_normals], axis=1))
-
     kernel = quadrature_kernel(n_spectral, k, trace="tangential")
     log_noise = cfg.log_noise
     if cfg.opt_noise:
@@ -111,25 +118,40 @@ def _nlml(post, model, Y):
     return float(data_fit + J * (0.5 * logdet_C + 0.5 * M * jnp.log(2.0 * jnp.pi)))
 
 
-def assemble_operator(cfg, semiaxes, k, points, e1, e2, n_spectral):
+def dipoles(points, e1, e2):
+    """The (point, normal, moment) of each dipole: two tangential moments per point."""
     configs = []
     for i in range(len(points)):
         n = points[i] / np.linalg.norm(points[i])
         configs.append((points[i], n, e1[i]))
         configs.append((points[i], n, e2[i]))
-    n_cfg = len(configs)
+    return configs
 
-    bnd_points, bnd_normals = boundary_collocation(semiaxes, cfg.n_boundary)
+
+def boundary_data(semiaxes, k, n_boundary, configs):
+    """Boundary currents X and the data Y, one column per transmitting dipole."""
+    bnd_points, bnd_normals = boundary_collocation(semiaxes, n_boundary)
     cols = [tangential_trace(incident_field_batch(bnd_points, z, k, p), bnd_normals).reshape(-1)
             for z, _, p in configs]
-    Y = jnp.asarray(np.stack(cols, axis=1))
+    X = jnp.asarray(np.concatenate([bnd_points, bnd_normals], axis=1))
+    return X, jnp.asarray(np.stack(cols, axis=1))
+
+
+def receiver_features(kernel, configs):
+    """Features of the Dirac currents at the receiving dipoles, one column each."""
+    X_query = jnp.asarray(np.stack([np.concatenate([x, nrm]) for x, nrm, _ in configs]))
+    Q = jnp.asarray(np.stack([q for _, _, q in configs]))
+    Phi_q = kernel.features(X_query).reshape(-1, len(configs), 3)
+    return jnp.einsum("fic,ic->fi", Phi_q, Q)
+
+
+def assemble_operator(cfg, semiaxes, k, points, e1, e2, n_spectral):
+    configs = dipoles(points, e1, e2)
+    _, Y = boundary_data(semiaxes, k, cfg.n_boundary, configs)
 
     model, post = fit(cfg, semiaxes, k, Y, n_spectral)
 
-    X_query = jnp.asarray(np.stack([np.concatenate([x, nrm]) for x, nrm, _ in configs]))
-    Q = jnp.asarray(np.stack([q for _, _, q in configs]))
-    Phi_q = model.kernel.features(X_query).reshape(-1, n_cfg, 3)
-    Psi = jnp.einsum("fic,ic->fi", Phi_q, Q)
+    Psi = receiver_features(model.kernel, configs)
     T = np.asarray(post.mean(Psi))
     Sigma = np.asarray(post.cov(Psi))
     nlml = _nlml(post, model, Y)
@@ -207,6 +229,53 @@ def run_field(args):
     print(f"wrote {args.out}  (slice {ng}x{ng}, source={z.tolist()}, pol={p.tolist()})")
 
 
+def run_sweep(args):
+    """Reaction operator over the (N_s, N_b) grid at every log noise, one Gram matrix per run.
+
+    The posterior mean is formed exactly as in `GaussianProcess.condition`, from
+    A = diag(exp(log_weights)) + Phi Phi^H / sigma^2 + JITTER I, but Phi Phi^H and Phi Y
+    are computed once per (N_s, N_b) and reused for every noise level.
+    A failed Cholesky is recorded as nan.
+    """
+    k, semiaxes, points, e1, e2 = load_config(args.config)
+    configs = dipoles(points, e1, e2)
+    ns_all, nb_all = np.array(args.ns), np.array(args.nb)
+    ln_all = np.arange(args.ln_max, args.ln_min - 0.5, -args.ln_step, dtype=float)
+    n = len(configs)
+    shape = (len(nb_all), len(ns_all), len(ln_all))
+    T = np.full(shape + (n, n), np.nan, dtype=complex)
+    std = np.full(shape + (n,), np.nan)
+    gram_eig = np.full((len(nb_all), len(ns_all), 2), np.nan)
+    for a, nb in enumerate(nb_all):
+        X, Y = boundary_data(semiaxes, k, int(nb), configs)
+        Y = Y.astype(jnp.complex128)
+        for b, ns in enumerate(ns_all):
+            kernel = quadrature_kernel(int(ns), k, trace="tangential")
+            phi = kernel.features(X)
+            G, PY = phi @ phi.conj().T, phi @ Y
+            Psi = receiver_features(kernel, configs)
+            prior = jnp.diag(jnp.exp(kernel.log_weights).astype(jnp.complex128))
+            lam = np.linalg.eigvalsh(np.asarray(G))
+            gram_eig[a, b] = lam[0], lam[-1]
+            for c, ln in enumerate(ln_all):
+                s2 = float(np.exp(ln))
+                A = prior + G / s2 + JITTER * jnp.eye(G.shape[0])
+                L = jax.scipy.linalg.cholesky(A, lower=True)
+                if not bool(jnp.all(jnp.isfinite(L))):
+                    continue
+                mu = jax.scipy.linalg.cho_solve((L, True), PY / s2)
+                T[a, b, c] = np.asarray(Psi.conj().T @ mu)
+                var = jnp.sum(Psi.conj() * jax.scipy.linalg.cho_solve((L, True), Psi), axis=0)
+                std[a, b, c] = np.sqrt(np.clip(np.asarray(var.real), 0.0, None))
+            print(f"nb={nb} ns={ns} ok={int(np.sum(np.isfinite(T[a, b, :, 0, 0])))}/{len(ln_all)}",
+                  flush=True)
+    os.makedirs(args.outdir, exist_ok=True)
+    out = os.path.join(args.outdir, "sweep.npz")
+    np.savez(out, n_spectral=ns_all, n_boundary=nb_all, log_noise=ln_all, T=T, std=std,
+             gram_eig=gram_eig, prior_precision=ns_all.astype(float), jitter=JITTER)
+    print(f"wrote {out}")
+
+
 def _interior_points(semiaxes, n_per_shell, shells=(0.4, 0.7)):
     pts = [np.asarray(fibonacci_sphere(n_per_shell)) * semiaxes * s for s in shells]
     return np.concatenate(pts, axis=0)
@@ -249,7 +318,7 @@ def add_common(sp):
     sp.add_argument("--config", default="res/config_ellipse.txt")
     sp.add_argument("--n-spectral", type=int, default=256)
     sp.add_argument("--n-boundary", type=int, default=1200)
-    sp.add_argument("--log-noise", type=float, default=-12.0)
+    sp.add_argument("--log-noise", type=float, default=LOG_NOISE)
     sp.add_argument("--opt-noise", action=argparse.BooleanOptionalAction, default=False)
     sp.add_argument("--opt-steps", type=int, default=200)
 
@@ -271,6 +340,16 @@ def main():
     fld.add_argument("--batch", type=int, default=4000)
     fld.add_argument("--out", default="out/ellipse/field.npz")
     fld.set_defaults(func=run_field)
+
+    sw = sub.add_parser("sweep", help="reaction operator over the (N_s, N_b) grid at every noise level")
+    sw.add_argument("--config", default="res/config_ellipse.txt")
+    sw.add_argument("--ns", type=int, nargs="+", default=list(GRID_NS))
+    sw.add_argument("--nb", type=int, nargs="+", default=list(GRID_NB))
+    sw.add_argument("--ln-max", type=float, default=-6.0)
+    sw.add_argument("--ln-min", type=float, default=-36.0)
+    sw.add_argument("--ln-step", type=float, default=1.0)
+    sw.add_argument("--outdir", default="out/sweep/ellipse")
+    sw.set_defaults(func=run_sweep)
 
     ks = sub.add_parser("ksweep", help="sweep wavenumber, record minimum subspace angle")
     ks.add_argument("--config", default="res/config_ellipse.txt")

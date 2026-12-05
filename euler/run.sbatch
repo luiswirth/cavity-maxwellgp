@@ -16,7 +16,6 @@
 #   euler/submit_grid.sh  [geom]  # convergence grid
 #   euler/submit_field.sh [geom]  # field slice at the highest-fidelity grid config
 #   euler/submit_noise.sh [geom]  # fixed-resolution sweep over assumed noise
-#   euler/submit_noise_grid.sh [geom]  # N_s sweep at each of several assumed noise levels
 set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 GEOM=$1; MODE=$2; TASKFILE=$3
