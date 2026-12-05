@@ -5,7 +5,7 @@
 #   ./run_local.sh grid  [geom...]   # 2D (N_s, N_b) convergence grid
 #   ./run_local.sh field [geom...]   # field slice at the highest-fidelity grid config
 #   ./run_local.sh noise [geom...]   # fixed-resolution sweep over assumed noise
-#   ./run_local.sh noise-grid [geom...]  # N_s sweep at each of several assumed noise levels
+#   ./run_local.sh sweep [geom...]   # the grid at every noise level, in one process
 #
 # geom defaults to: ellipse sphere. Requires uv (https://docs.astral.sh/uv/).
 set -euo pipefail
@@ -15,8 +15,8 @@ case "$MODE" in
   grid)  TASKFILE=euler/grid.txt;;
   field) TASKFILE=euler/field.txt;;
   noise) TASKFILE=euler/noise.txt;;
-  noise-grid) TASKFILE=euler/noise_grid.txt;;
-  *) echo "usage: $0 grid|field|noise|noise-grid [geom...]" >&2; exit 1;;
+  sweep) TASKFILE=;;
+  *) echo "usage: $0 grid|field|noise|sweep [geom...]" >&2; exit 1;;
 esac
 [[ $# -eq 0 ]] && set -- ellipse sphere
 
@@ -27,6 +27,11 @@ uv sync --quiet
 for geom in "$@"; do
   base="$ROOT/out/$MODE/$geom"
   rm -rf "$base"; mkdir -p "$base"
+  if [[ "$MODE" == sweep ]]; then
+    uv run --project "$ROOT" epgp-operator sweep --config "$ROOT/res/config_${geom}.txt" --outdir "$base"
+    echo "$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown),$(hostname),$(date -Is)" > "$base/provenance.csv"
+    continue
+  fi
   while read -r NS NB LN; do
     R="$base"; NOISE_ARG=()
     if [[ -n "${LN:-}" ]]; then
