@@ -21,7 +21,8 @@ JITTER = 1e-8
 # e^-30 fails at N_s = 1024, N_b = 8192 (see the `sweep` mode).
 LOG_NOISE = -29.0
 
-GRID_NS = (16, 32, 64, 128, 192, 256, 384, 512, 768, 1024)
+# Dense where the error still falls with N_s, coarser on the floor.
+GRID_NS = tuple(range(16, 513, 16)) + tuple(range(576, 1025, 64))
 GRID_NB = (256, 512, 1024, 2048, 4096, 8192)
 
 
@@ -236,6 +237,13 @@ def run_sweep(args):
     A = diag(exp(log_weights)) + Phi Phi^H / sigma^2 + JITTER I, but Phi Phi^H and Phi Y
     are computed once per (N_s, N_b) and reused for every noise level.
     A failed Cholesky is recorded as nan.
+
+    Also the negative log marginal likelihood of the data of all transmitters, in the complex
+    form y^H C^-1 y + log det C + n log pi with C = K + sigma^2 I, summed over the transmitters:
+    `nlml` for the n = 3 N_b Cartesian components the model observes, and `nlml_tangential`
+    for the n = 2 N_b tangential ones. `quad_tangential` is its data term y^H C^-1 y, which
+    gives the maximum-likelihood amplitude of the prior at a fixed ratio sigma^2 / amplitude. The normal component of the data and of every feature
+    vanishes, so the two differ by the normal part alone, J (N_b log(pi sigma^2) + |y_n|^2 / sigma^2).
     """
     k, semiaxes, points, e1, e2 = load_config(args.config)
     configs = dipoles(points, e1, e2)
@@ -246,9 +254,17 @@ def run_sweep(args):
     T = np.full(shape + (n, n), np.nan, dtype=complex)
     std = np.full(shape + (n,), np.nan)
     gram_eig = np.full((len(nb_all), len(ns_all), 2), np.nan)
+    nlml = np.full(shape, np.nan)
+    nlml_t = np.full(shape, np.nan)
+    quad_t = np.full(shape, np.nan)
+    J = n
     for a, nb in enumerate(nb_all):
         X, Y = boundary_data(semiaxes, k, int(nb), configs)
         Y = Y.astype(jnp.complex128)
+        normals = np.asarray(X[:, 3:])
+        Yn = np.einsum("ipj,ip->ij", np.asarray(Y).reshape(int(nb), 3, J), normals)
+        yy = float(jnp.vdot(Y, Y).real)
+        yy_t = yy - float(np.sum(np.abs(Yn) ** 2))
         for b, ns in enumerate(ns_all):
             kernel = quadrature_kernel(int(ns), k, trace="tangential")
             phi = kernel.features(X)
@@ -267,12 +283,19 @@ def run_sweep(args):
                 T[a, b, c] = np.asarray(Psi.conj().T @ mu)
                 var = jnp.sum(Psi.conj() * jax.scipy.linalg.cho_solve((L, True), Psi), axis=0)
                 std[a, b, c] = np.sqrt(np.clip(np.asarray(var.real), 0.0, None))
+                fit = float(jnp.sum((PY.conj() * mu).real))
+                logdet_A = 2.0 * float(jnp.sum(jnp.log(jnp.diagonal(L).real)))
+                logdet_W = -float(jnp.sum(kernel.log_weights))
+                quad_t[a, b, c] = (yy_t - fit) / s2
+                for out, m, y2 in ((nlml, 3 * int(nb), yy), (nlml_t, 2 * int(nb), yy_t)):
+                    out[a, b, c] = ((y2 - fit) / s2
+                                    + J * (m * ln + logdet_W + logdet_A + m * np.log(np.pi)))
             print(f"nb={nb} ns={ns} ok={int(np.sum(np.isfinite(T[a, b, :, 0, 0])))}/{len(ln_all)}",
                   flush=True)
     os.makedirs(args.outdir, exist_ok=True)
     out = os.path.join(args.outdir, "sweep.npz")
     np.savez(out, n_spectral=ns_all, n_boundary=nb_all, log_noise=ln_all, T=T, std=std,
-             gram_eig=gram_eig, prior_precision=ns_all.astype(float), jitter=JITTER)
+             gram_eig=gram_eig, nlml=nlml, nlml_tangential=nlml_t, quad_tangential=quad_t, prior_precision=ns_all.astype(float), jitter=JITTER)
     print(f"wrote {out}")
 
 
