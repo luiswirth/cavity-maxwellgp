@@ -3,18 +3,15 @@ import os
 from dataclasses import dataclass
 
 import jax
-import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 import optax
-from maxwellgp import GaussianProcess, MaxwellKernel
+from maxwellgp import Gaussian, PlaneWaves, electric, tangential
 from maxwellgp.utils import fibonacci_sphere
 
 from .analytic import incident_field_batch
 
 jax.config.update("jax_enable_x64", True)
-
-JITTER = 1e-8
 
 # The data are exact, so the noise variance is only regularization: the smallest
 # that keeps the Cholesky factorization stable over the whole (N_s, N_b) grid.
@@ -49,15 +46,15 @@ def load_config(path):
     return float(k), semiaxes, data[:, 0:3], data[:, 3:6], data[:, 6:9]
 
 
-def quadrature_kernel(n_spectral, k, **kw):
-    """Plane-wave kernel with the equal-weight quadrature of the uniform probability measure on the sphere.
+def quadrature_prior(n_spectral, k):
+    """The plane waves of a Fibonacci lattice and the prior of unit amplitude on them.
 
-    Each of the N_s directions carries weight 1/N_s, so the discrete prior approximates
-    one fixed prior whatever N_s. `log_weights` holds the log precision of each feature.
+    Each of the N_s directions carries weight 1/N_s, the equal-weight quadrature of the
+    uniform probability measure on the sphere, so the discrete prior approximates one
+    fixed prior whatever N_s.
     """
-    kernel = MaxwellKernel(n_spectral=n_spectral, wavenumber=k, **kw)
-    precision = jnp.full_like(kernel.log_weights, jnp.log(n_spectral))
-    return eqx.tree_at(lambda m: m.log_weights, kernel, precision)
+    pw = PlaneWaves.fibonacci(n_spectral, k)
+    return pw, Gaussian.prior(jnp.full(pw.n_features, 1.0 / n_spectral))
 
 
 def boundary_collocation(semiaxes, n):
@@ -73,13 +70,18 @@ def tangential_trace(Ei, normals):
     return -(Ei - En * normals)
 
 
-def optimize_log_noise(kernel, log_noise0, X_train, Y, steps, lr=0.05):
+def boundary_features(pw, points, normals):
+    """The tangential traces of E at the boundary points, (F, N_b, 3)."""
+    return tangential(electric(pw.points(jnp.asarray(points))), jnp.asarray(normals))
+
+
+def optimize_log_noise(prior, log_noise0, Phi, Y, steps, lr=0.05):
     ln = jnp.asarray(log_noise0)
     opt = optax.adam(lr)
     state = opt.init(ln)
 
     def loss_of(ln):
-        return GaussianProcess(kernel, log_noise=ln).nlml(X_train, Y)
+        return -prior.log_marginal_likelihood(Phi, Y, jnp.exp(ln))
 
     @jax.jit
     def step(ln, state):
@@ -95,28 +97,15 @@ def optimize_log_noise(kernel, log_noise0, X_train, Y, steps, lr=0.05):
 
 
 def fit(cfg, semiaxes, k, Y, n_spectral):
+    """The plane waves, the prior, the posterior given the boundary data Y and the log noise."""
     bnd_points, bnd_normals = boundary_collocation(semiaxes, cfg.n_boundary)
-    X_train = jnp.asarray(np.concatenate([bnd_points, bnd_normals], axis=1))
-    kernel = quadrature_kernel(n_spectral, k, trace="tangential")
+    pw, prior = quadrature_prior(n_spectral, k)
+    Phi = boundary_features(pw, bnd_points, bnd_normals)
     log_noise = cfg.log_noise
     if cfg.opt_noise:
-        log_noise, _ = optimize_log_noise(kernel, log_noise, X_train, Y, cfg.opt_steps)
+        log_noise, _ = optimize_log_noise(prior, log_noise, Phi, Y, cfg.opt_steps)
         print(f"tuned log_noise = {log_noise:.4f} (eps={np.exp(log_noise):.3e})")
-    model = GaussianProcess(kernel, log_noise=log_noise)
-    return model, model.condition(X_train, Y, jitter=JITTER)
-
-
-def _nlml(post, model, Y):
-    # Marginal likelihood reusing the conditioned factor (no re-factorization):
-    # Phi_Y = A mu_w = L (L^H mu_w), and the nlml fit term is <Phi_Y, mu_w>.
-    L, w = post.L, post.mu_w
-    M, J = Y.shape
-    Phi_Y = L @ (L.conj().T @ w)
-    data_fit = 0.5 * (jnp.vdot(Y, Y).real / jnp.exp(model.log_noise)
-                      - jnp.sum((Phi_Y.conj() * w).real))
-    logdet_A = 2.0 * jnp.sum(jnp.log(jnp.diagonal(L).real))
-    logdet_C = logdet_A + M * model.log_noise - jnp.sum(model.kernel.log_weights)
-    return float(data_fit + J * (0.5 * logdet_C + 0.5 * M * jnp.log(2.0 * jnp.pi)))
+    return pw, prior, prior.condition(Phi, Y, np.exp(log_noise)), Phi, log_noise
 
 
 def dipoles(points, e1, e2):
@@ -130,33 +119,31 @@ def dipoles(points, e1, e2):
 
 
 def boundary_data(semiaxes, k, n_boundary, configs):
-    """Boundary currents X and the data Y, one column per transmitting dipole."""
+    """The data at the boundary points, (N_b, 3, J), one column per transmitting dipole."""
     bnd_points, bnd_normals = boundary_collocation(semiaxes, n_boundary)
-    cols = [tangential_trace(incident_field_batch(bnd_points, z, k, p), bnd_normals).reshape(-1)
+    cols = [tangential_trace(incident_field_batch(bnd_points, z, k, p), bnd_normals)
             for z, _, p in configs]
-    X = jnp.asarray(np.concatenate([bnd_points, bnd_normals], axis=1))
-    return X, jnp.asarray(np.stack(cols, axis=1))
+    return jnp.asarray(np.stack(cols, axis=-1))
 
 
-def receiver_features(kernel, configs):
-    """Features of the Dirac currents at the receiving dipoles, one column each."""
-    X_query = jnp.asarray(np.stack([np.concatenate([x, nrm]) for x, nrm, _ in configs]))
+def receiver_features(pw, configs):
+    """The Dirac currents of the receiving dipoles, E at each point paired with its moment."""
+    X = jnp.asarray(np.stack([x for x, _, _ in configs]))
     Q = jnp.asarray(np.stack([q for _, _, q in configs]))
-    Phi_q = kernel.features(X_query).reshape(-1, len(configs), 3)
-    return jnp.einsum("fic,ic->fi", Phi_q, Q)
+    return jnp.einsum("fic,ic->fi", electric(pw.points(X)), Q)
 
 
 def assemble_operator(cfg, semiaxes, k, points, e1, e2, n_spectral):
     configs = dipoles(points, e1, e2)
-    _, Y = boundary_data(semiaxes, k, cfg.n_boundary, configs)
+    Y = boundary_data(semiaxes, k, cfg.n_boundary, configs)
 
-    model, post = fit(cfg, semiaxes, k, Y, n_spectral)
+    pw, prior, post, Phi, log_noise = fit(cfg, semiaxes, k, Y, n_spectral)
 
-    Psi = receiver_features(model.kernel, configs)
+    Psi = receiver_features(pw, configs)
     T = np.asarray(post.mean(Psi))
     Sigma = np.asarray(post.cov(Psi))
-    nlml = _nlml(post, model, Y)
-    return T, Sigma, nlml, post, model
+    nlml = -float(prior.log_marginal_likelihood(Phi, Y, np.exp(log_noise)))
+    return T, Sigma, nlml, post, log_noise
 
 
 def run_operator(args):
@@ -164,11 +151,11 @@ def run_operator(args):
     ns, nb = args.n_spectral, args.n_boundary
     k, semiaxes, points, e1, e2 = load_config(args.config)
     cfg = GPConfig.from_args(args)
-    T, Sigma, nlml, post, model = assemble_operator(cfg, semiaxes, k, points, e1, e2, ns)
+    T, Sigma, nlml, post, log_noise = assemble_operator(cfg, semiaxes, k, points, e1, e2, ns)
 
     # A non-finite factor is a failed Cholesky: the solve is recorded, as nan.
-    LLh = np.asarray(post.L @ post.L.conj().T)
-    cond = float(np.linalg.cond(LLh)) if np.all(np.isfinite(LLh)) else float("nan")
+    ok = bool(np.all(np.isfinite(np.asarray(post.chol))))
+    cond = float(np.linalg.cond(np.asarray(post.precision))) if ok else float("nan")
     recip = np.linalg.norm(T - T.T) / np.linalg.norm(T)
     std = np.sqrt(np.clip(np.real(np.diag(Sigma)), 0.0, None))
     os.makedirs(args.outdir, exist_ok=True)
@@ -179,7 +166,7 @@ def run_operator(args):
     print(f"cond={cond:.6e}")
     print(f"recip={recip:.3e}")
     print(f"mean_std={std.mean():.6e}")
-    print(f"log_noise={float(model.log_noise):.6f}")
+    print(f"log_noise={float(log_noise):.6f}")
     print(f"nlml={nlml:.6e}")
     print(f"wrote {out}")
 
@@ -192,10 +179,9 @@ def run_field(args):
 
     cfg = GPConfig.from_args(args)
     bnd_points, bnd_normals = boundary_collocation(semiaxes, cfg.n_boundary)
-    y = jnp.asarray(tangential_trace(incident_field_batch(bnd_points, z, k, p),
-                                     bnd_normals).reshape(-1, 1))
+    y = jnp.asarray(tangential_trace(incident_field_batch(bnd_points, z, k, p), bnd_normals))
 
-    model, post = fit(cfg, semiaxes, k, y, args.n_spectral)
+    pw, _, post, _, _ = fit(cfg, semiaxes, k, y, args.n_spectral)
 
     xs = np.linspace(-1.05 * a, 1.05 * a, args.ngrid)
     zs = np.linspace(-1.05 * c, 1.05 * c, args.ngrid)
@@ -204,11 +190,11 @@ def run_field(args):
 
     mean_chunks, var_chunks = [], []
     for i in range(0, len(pts), args.batch):
-        phi = model.kernel.feature_map.full(jnp.asarray(pts[i : i + args.batch]))
-        mean_chunks.append(np.asarray(post.mean(phi)))
-        var_chunks.append(np.asarray(post.var(phi)))
-    field6 = np.concatenate(mean_chunks).reshape(-1, 6)
-    var6 = np.concatenate(var_chunks).reshape(-1, 6)
+        P = pw.points(jnp.asarray(pts[i : i + args.batch]))
+        mean_chunks.append(np.asarray(post.mean(P)))
+        var_chunks.append(np.asarray(post.var(P)))
+    field6 = np.concatenate(mean_chunks)
+    var6 = np.concatenate(var_chunks)
     Escat = field6[:, :3]
     Escat_std = np.sqrt(var6[:, :3])
     Einc = incident_field_batch(pts, z, k, p)
@@ -233,17 +219,17 @@ def run_field(args):
 def run_sweep(args):
     """Reaction operator over the (N_s, N_b) grid at every log noise, one Gram matrix per run.
 
-    The posterior mean is formed exactly as in `GaussianProcess.condition`, from
-    A = diag(exp(log_weights)) + Phi Phi^H / sigma^2 + JITTER I, but Phi Phi^H and Phi Y
-    are computed once per (N_s, N_b) and reused for every noise level.
-    A failed Cholesky is recorded as nan.
+    The posterior is the one `Gaussian.condition` forms, written in its information form
+    directly, so that Phi Phi^H and Phi Y are computed once per (N_s, N_b) and reused for
+    every noise level. A failed Cholesky is recorded as nan.
 
-    Also the negative log marginal likelihood of the data of all transmitters, in the complex
-    form y^H C^-1 y + log det C + n log pi with C = K + sigma^2 I, summed over the transmitters:
-    `nlml` for the n = 3 N_b Cartesian components the model observes, and `nlml_tangential`
-    for the n = 2 N_b tangential ones. `quad_tangential` is its data term y^H C^-1 y, which
-    gives the maximum-likelihood amplitude of the prior at a fixed ratio sigma^2 / amplitude. The normal component of the data and of every feature
-    vanishes, so the two differ by the normal part alone, J (N_b log(pi sigma^2) + |y_n|^2 / sigma^2).
+    `quad_tangential` is the data term y^H C^-1 y of the complex marginal likelihood of the
+    tangential data of all transmitters, C = K + sigma^2 I, which gives the maximum-likelihood
+    amplitude of the prior at a fixed ratio sigma^2 / amplitude. It is formed as the minimum
+    of the posterior objective, |y - Phi^H mu|^2 / sigma^2 + mu^H W^-1 mu, a sum of positive
+    terms that does not cancel when sigma is far below the data (as in
+    `Gaussian.log_marginal_likelihood`); the normal component of the data, zero up to
+    rounding, is left out.
     """
     k, semiaxes, points, e1, e2 = load_config(args.config)
     configs = dipoles(args.radius * points, e1, e2)
@@ -254,48 +240,37 @@ def run_sweep(args):
     T = np.full(shape + (n, n), np.nan, dtype=complex)
     std = np.full(shape + (n,), np.nan)
     gram_eig = np.full((len(nb_all), len(ns_all), 2), np.nan)
-    nlml = np.full(shape, np.nan)
-    nlml_t = np.full(shape, np.nan)
     quad_t = np.full(shape, np.nan)
-    J = n
     for a, nb in enumerate(nb_all):
-        X, Y = boundary_data(semiaxes, k, int(nb), configs)
-        Y = Y.astype(jnp.complex128)
-        normals = np.asarray(X[:, 3:])
-        Yn = np.einsum("ipj,ip->ij", np.asarray(Y).reshape(int(nb), 3, J), normals)
-        yy = float(jnp.vdot(Y, Y).real)
-        yy_t = yy - float(np.sum(np.abs(Yn) ** 2))
+        bnd_points, bnd_normals = boundary_collocation(semiaxes, int(nb))
+        Y = boundary_data(semiaxes, k, int(nb), configs)
+        Yn = np.einsum("ipj,ip->ij", np.asarray(Y), bnd_normals)
+        Yf = Y.reshape(3 * int(nb), n)
         for b, ns in enumerate(ns_all):
-            kernel = quadrature_kernel(int(ns), k, trace="tangential")
-            phi = kernel.features(X)
-            G, PY = phi @ phi.conj().T, phi @ Y
-            Psi = receiver_features(kernel, configs)
-            prior = jnp.diag(jnp.exp(kernel.log_weights).astype(jnp.complex128))
+            pw, prior = quadrature_prior(int(ns), k)
+            P = boundary_features(pw, bnd_points, bnd_normals).reshape(pw.n_features, -1)
+            G, PY = P @ P.conj().T, P @ Yf
+            Psi = receiver_features(pw, configs)
             lam = np.linalg.eigvalsh(np.asarray(G))
             gram_eig[a, b] = lam[0], lam[-1]
             for c, ln in enumerate(ln_all):
                 s2 = float(np.exp(ln))
-                A = prior + G / s2 + JITTER * jnp.eye(G.shape[0])
-                L = jax.scipy.linalg.cholesky(A, lower=True)
-                if not bool(jnp.all(jnp.isfinite(L))):
+                post = Gaussian(prior.precision + G / s2, PY / s2)
+                if not bool(jnp.all(jnp.isfinite(post.chol))):
                     continue
-                mu = jax.scipy.linalg.cho_solve((L, True), PY / s2)
-                T[a, b, c] = np.asarray(Psi.conj().T @ mu)
-                var = jnp.sum(Psi.conj() * jax.scipy.linalg.cho_solve((L, True), Psi), axis=0)
-                std[a, b, c] = np.sqrt(np.clip(np.asarray(var.real), 0.0, None))
-                fit = float(jnp.sum((PY.conj() * mu).real))
-                logdet_A = 2.0 * float(jnp.sum(jnp.log(jnp.diagonal(L).real)))
-                logdet_W = -float(jnp.sum(kernel.log_weights))
-                quad_t[a, b, c] = (yy_t - fit) / s2
-                for out, m, y2 in ((nlml, 3 * int(nb), yy), (nlml_t, 2 * int(nb), yy_t)):
-                    out[a, b, c] = ((y2 - fit) / s2
-                                    + J * (m * ln + logdet_W + logdet_A + m * np.log(np.pi)))
+                mu = post.weights_mean
+                T[a, b, c] = np.asarray(post.mean(Psi))
+                std[a, b, c] = np.sqrt(np.asarray(post.var(Psi)))
+                r = Yf - P.conj().T @ mu
+                quad_t[a, b, c] = ((float(jnp.vdot(r, r).real) - float(np.sum(np.abs(Yn) ** 2))) / s2
+                                   + float(jnp.vdot(mu, prior.precision @ mu).real))
             print(f"nb={nb} ns={ns} ok={int(np.sum(np.isfinite(T[a, b, :, 0, 0])))}/{len(ln_all)}",
                   flush=True)
     os.makedirs(args.outdir, exist_ok=True)
     out = os.path.join(args.outdir, "sweep.npz")
     np.savez(out, n_spectral=ns_all, n_boundary=nb_all, log_noise=ln_all, T=T, std=std,
-             gram_eig=gram_eig, nlml=nlml, nlml_tangential=nlml_t, quad_tangential=quad_t, prior_precision=ns_all.astype(float), jitter=JITTER, radius=args.radius)
+             gram_eig=gram_eig, quad_tangential=quad_t, prior_precision=ns_all.astype(float),
+             jitter=0.0, radius=args.radius)
     print(f"wrote {out}")
 
 
@@ -323,11 +298,9 @@ def run_ksweep(args):
             n_b = int(max(250, round(args.oversample * 2 * n_spec / 3)))
             n_i = max(40, n_spec // 4)
             bnd_points, bnd_normals = boundary_collocation(semiaxes, n_b)
-            Xb = jnp.asarray(np.concatenate([bnd_points, bnd_normals], axis=1))
-            Xi = jnp.asarray(_interior_points(semiaxes, n_i))
-            fm = MaxwellKernel(n_spectral=n_spec, wavenumber=float(k)).feature_map
-            Ab = np.asarray(fm.tangential(Xb)).T   # (3*n_b, F)
-            Ai = np.asarray(fm.full(Xi)).T          # (6*n_i, F)
+            pw = PlaneWaves.fibonacci(n_spec, float(k))
+            Ab = np.asarray(boundary_features(pw, bnd_points, bnd_normals)).reshape(pw.n_features, -1).T
+            Ai = np.asarray(pw.points(jnp.asarray(_interior_points(semiaxes, n_i)))).reshape(pw.n_features, -1).T
             M = np.vstack([Ab, Ai])
             Q, _ = np.linalg.qr(M, mode="reduced")
             Qb = Q[: Ab.shape[0], :]
