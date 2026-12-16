@@ -2,6 +2,7 @@ import argparse
 import os
 from dataclasses import dataclass
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -70,9 +71,10 @@ def tangential_trace(Ei, normals):
     return -(Ei - En * normals)
 
 
+@eqx.filter_jit
 def boundary_features(pw, points, normals):
     """The tangential traces of E at the boundary points, (F, N_b, 3)."""
-    return tangential(electric(pw.points(jnp.asarray(points))), jnp.asarray(normals))
+    return tangential(electric(pw.points(points)), normals)
 
 
 def optimize_log_noise(prior, log_noise0, Phi, Y, steps, lr=0.05):
@@ -142,8 +144,7 @@ def assemble_operator(cfg, semiaxes, k, points, e1, e2, n_spectral):
     Psi = receiver_features(pw, configs)
     T = np.asarray(post.mean(Psi))
     Sigma = np.asarray(post.cov(Psi))
-    nlml = -float(prior.log_marginal_likelihood(Phi, Y, np.exp(log_noise)))
-    return T, Sigma, nlml, post, log_noise
+    return T, Sigma, post, log_noise
 
 
 def run_operator(args):
@@ -151,7 +152,7 @@ def run_operator(args):
     ns, nb = args.n_spectral, args.n_boundary
     k, semiaxes, points, e1, e2 = load_config(args.config)
     cfg = GPConfig.from_args(args)
-    T, Sigma, nlml, post, log_noise = assemble_operator(cfg, semiaxes, k, points, e1, e2, ns)
+    T, Sigma, post, log_noise = assemble_operator(cfg, semiaxes, k, points, e1, e2, ns)
 
     # A non-finite factor is a failed Cholesky: the solve is recorded, as nan.
     ok = bool(np.all(np.isfinite(np.asarray(post.chol))))
@@ -167,7 +168,6 @@ def run_operator(args):
     print(f"recip={recip:.3e}")
     print(f"mean_std={std.mean():.6e}")
     print(f"log_noise={float(log_noise):.6f}")
-    print(f"nlml={nlml:.6e}")
     print(f"wrote {out}")
 
 
@@ -181,7 +181,7 @@ def run_field(args):
     bnd_points, bnd_normals = boundary_collocation(semiaxes, cfg.n_boundary)
     y = jnp.asarray(tangential_trace(incident_field_batch(bnd_points, z, k, p), bnd_normals))
 
-    pw, _, post, _, _ = fit(cfg, semiaxes, k, y, args.n_spectral)
+    pw, _, post, _, log_noise = fit(cfg, semiaxes, k, y, args.n_spectral)
 
     xs = np.linspace(-1.05 * a, 1.05 * a, args.ngrid)
     zs = np.linspace(-1.05 * c, 1.05 * c, args.ngrid)
@@ -212,6 +212,7 @@ def run_field(args):
         Etot=Etot.reshape(ng, ng, 3),
         mask=inside.reshape(ng, ng),
         semiaxes=semiaxes, source=z, pol=p, k=k,
+        n_spectral=args.n_spectral, n_boundary=cfg.n_boundary, log_noise=float(log_noise),
     )
     print(f"wrote {args.out}  (slice {ng}x{ng}, source={z.tolist()}, pol={p.tolist()})")
 
