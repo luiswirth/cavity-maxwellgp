@@ -8,7 +8,7 @@ import numpy as np
 from maxwellgp import Gaussian, PlaneWaves, electric, tangential
 from maxwellgp.utils import fibonacci_sphere
 
-from .analytic import incident_field_batch
+from .analytic import incident_field
 
 jax.config.update("jax_enable_x64", True)
 
@@ -84,7 +84,7 @@ def dipoles(points, e1, e2):
 def boundary_data(semiaxes, k, n_boundary, configs):
     """The data at the boundary points, (N_b, 3, J), one column per transmitting dipole."""
     bnd_points, bnd_normals = boundary_collocation(semiaxes, n_boundary)
-    cols = [tangential_trace(incident_field_batch(bnd_points, z, k, p), bnd_normals)
+    cols = [tangential_trace(incident_field(bnd_points, z, k, p), bnd_normals)
             for z, _, p in configs]
     return jnp.asarray(np.stack(cols, axis=-1))
 
@@ -103,7 +103,7 @@ def run_field(args):
     p = np.array(args.pol, dtype=float)
 
     bnd_points, bnd_normals = boundary_collocation(semiaxes, args.n_boundary)
-    y = jnp.asarray(tangential_trace(incident_field_batch(bnd_points, z, k, p), bnd_normals))
+    y = jnp.asarray(tangential_trace(incident_field(bnd_points, z, k, p), bnd_normals))
 
     pw, post = fit(semiaxes, k, y, args.n_spectral, args.n_boundary, args.log_noise)
 
@@ -121,7 +121,7 @@ def run_field(args):
     var6 = np.concatenate(var_chunks)
     Escat = field6[:, :3]
     Escat_std = np.sqrt(var6[:, :3])
-    Einc = incident_field_batch(pts, z, k, p)
+    Einc = incident_field(pts, z, k, p)
     Etot = Einc + Escat
 
     inside = (pts[:, 0] ** 2 / a**2 + pts[:, 1] ** 2 / b**2 + pts[:, 2] ** 2 / c**2) <= 1.0
