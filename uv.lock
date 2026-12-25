@@ -168,7 +168,7 @@ wheels = [
 [[package]]
 name = "maxwellgp"
 version = "0.1.0"
-source = { git = "https://github.com/luiswirth/maxwellgp.git?branch=main#b78b9a09461579bafedd82cbcad86853b07f37ef" }
+source = { git = "https://github.com/luiswirth/maxwellgp.git?branch=main#200c5909b7289fdf01f8d4b57d5e190d4da8707e" }
 dependencies = [
     { name = "equinox" },
     { name = "jax" },
