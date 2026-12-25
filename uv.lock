@@ -36,7 +36,7 @@ requires-dist = [
     { name = "equinox", specifier = ">=0.13.8" },
     { name = "jax", specifier = ">=0.8.1" },
     { name = "jax", extras = ["cuda12"], marker = "extra == 'gpu'", specifier = ">=0.8.1" },
-    { name = "maxwellgp", git = "https://github.com/luiswirth/maxwellgp.git?branch=main" },
+    { name = "maxwellgp", git = "https://github.com/Felixiose/maxwellgp.git?branch=main" },
     { name = "numpy", specifier = ">=2.4.4" },
 ]
 provides-extras = ["gpu"]
@@ -168,7 +168,7 @@ wheels = [
 [[package]]
 name = "maxwellgp"
 version = "0.1.0"
-source = { git = "https://github.com/luiswirth/maxwellgp.git?branch=main#200c5909b7289fdf01f8d4b57d5e190d4da8707e" }
+source = { git = "https://github.com/Felixiose/maxwellgp.git?branch=main#555e3764d20e003335ea6568730f507db982e2a7" }
 dependencies = [
     { name = "equinox" },
     { name = "jax" },

@@ -1,7 +1,7 @@
 # cavity-maxwellgp
 
 The Maxwell Gaussian process in the interior PEC cavity: a thin layer over
-[maxwellgp](https://github.com/luiswirth/maxwellgp) that owns the cavity physics
+[maxwellgp](https://github.com/Felixiose/maxwellgp) that owns the cavity physics
 (the dipole fields, the boundary data) and computes the dipole reaction operator
 `T` with its receiver standard deviations, and field slices.
 
